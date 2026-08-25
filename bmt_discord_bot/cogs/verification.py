@@ -11,6 +11,7 @@ import aiohttp
 import discord
 from aiohttp import web
 from discord.ext import commands
+from google.auth.exceptions import GoogleAuthError
 from google.auth.transport import requests as google_requests
 from google.oauth2 import id_token as google_id_token
 
@@ -184,7 +185,7 @@ class Verification(commands.Cog):
                 google_requests.Request(),
                 audience=self.config.client_id,
             )
-        except ValueError:
+        except (ValueError, GoogleAuthError):
             logger.exception("Received invalid id_token from Google")
             return self._page(
                 "Verification failed",
