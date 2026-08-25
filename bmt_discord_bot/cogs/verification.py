@@ -4,7 +4,6 @@ import logging
 import os
 import secrets
 import time
-from dataclasses import dataclass
 from urllib.parse import urlencode
 
 import aiohttp
@@ -15,67 +14,43 @@ from google.auth.exceptions import GoogleAuthError
 from google.auth.transport import requests as google_requests
 from google.oauth2 import id_token as google_id_token
 
+from bmt_discord_bot import Bot, Context
+
 logger = logging.getLogger(__name__)
 
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 STATE_TTL = 600  # seconds
 
-
-@dataclass(frozen=True)
-class Config:
-    base_url: str
-    client_id: str
-    client_secret: str
-    guild_id: int
-    role_id: int
-    hosted_domain: str
-    port: int
-
-    @classmethod
-    def from_environment(cls) -> "Config | None":
-        try:
-            return cls(
-                base_url=os.environ["VERIFICATION_BASE_URL"].rstrip("/"),
-                client_id=os.environ["VERIFICATION_GOOGLE_CLIENT_ID"],
-                client_secret=os.environ["VERIFICATION_GOOGLE_CLIENT_SECRET"],
-                guild_id=int(os.environ["VERIFICATION_GUILD_ID"]),
-                role_id=int(os.environ["VERIFICATION_ROLE_ID"]),
-                hosted_domain=os.environ.get("VERIFICATION_HOSTED_DOMAIN", "berkeley.edu"),
-                port=int(os.environ.get("VERIFICATION_PORT", "8080")),
-            )
-        except KeyError:
-            return None
-
-    @property
-    def redirect_uri(self) -> str:
-        return f"{self.base_url}/callback"
+BASE_URL = os.environ["VERIFICATION_BASE_URL"].rstrip("/")
+GOOGLE_CLIENT_ID = os.environ["VERIFICATION_GOOGLE_CLIENT_ID"]
+GOOGLE_CLIENT_SECRET = os.environ["VERIFICATION_GOOGLE_CLIENT_SECRET"]
+GUILD_ID = int(os.environ["VERIFICATION_GUILD_ID"])
+ROLE_ID = int(os.environ["VERIFICATION_ROLE_ID"])
+HOSTED_DOMAIN = os.environ.get("VERIFICATION_HOSTED_DOMAIN", "berkeley.edu")
+PORT = int(os.environ.get("VERIFICATION_PORT", "8080"))
+REDIRECT_URI = f"{BASE_URL}/callback"
 
 
 class Verification(commands.Cog):
     """Verifies Berkeley affiliation via Google Sign-In and grants a role."""
 
-    def __init__(self, bot):
+    def __init__(self, bot: Bot):
         self.bot = bot
-        self.config = Config.from_environment()
         self.pending: dict[str, tuple[int, float]] = {}  # state -> (user_id, expires_at)
         self.session: aiohttp.ClientSession | None = None
         self.runner: web.AppRunner | None = None
 
     async def cog_load(self):
-        if self.config is None:
-            logger.warning("Verification disabled; VERIFICATION_* env vars are not set")
-            return
-
         self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15))
 
         app = web.Application()
         app.add_routes([web.get("/callback", self.handle_callback)])
         self.runner = web.AppRunner(app, access_log=None)
         await self.runner.setup()
-        site = web.TCPSite(self.runner, "0.0.0.0", self.config.port)
+        site = web.TCPSite(self.runner, "0.0.0.0", PORT)
         await site.start()
-        logger.info("Verification web server listening on port %d", self.config.port)
+        logger.info("Verification web server listening on port %d", PORT)
 
     async def cog_unload(self):
         if self.runner is not None:
@@ -97,25 +72,25 @@ class Verification(commands.Cog):
     @commands.hybrid_command()
     @commands.guild_only()
     @commands.cooldown(2, 60, commands.BucketType.user)
-    async def verify(self, ctx):
+    async def verify(self, ctx: Context):
         """Verify your Berkeley Google account to get the Verified role."""
 
-        if self.config is None or ctx.guild.id != self.config.guild_id:
+        if ctx.guild.id != GUILD_ID:
             await ctx.send("Verification is not set up in this server.", ephemeral=True)
             return
 
-        role = ctx.guild.get_role(self.config.role_id)
+        role = ctx.guild.get_role(ROLE_ID)
         if role is not None and role in ctx.author.roles:
             await ctx.send("You're already verified!", ephemeral=True)
             return
 
         query = urlencode(
             {
-                "client_id": self.config.client_id,
-                "redirect_uri": self.config.redirect_uri,
+                "client_id": GOOGLE_CLIENT_ID,
+                "redirect_uri": REDIRECT_URI,
                 "response_type": "code",
                 "scope": "openid email",
-                "hd": self.config.hosted_domain,
+                "hd": HOSTED_DOMAIN,
                 "prompt": "select_account",
                 "state": self._new_state(ctx.author.id),
             }
@@ -127,7 +102,7 @@ class Verification(commands.Cog):
             )
         )
         message = (
-            f"Sign in with your **@{self.config.hosted_domain}** Google account to get verified. "
+            f"Sign in with your **@{HOSTED_DOMAIN}** Google account to get verified. "
             "This link is tied to your Discord account and expires in 10 minutes."
         )
         if ctx.interaction is not None:
@@ -141,7 +116,7 @@ class Verification(commands.Cog):
             await ctx.send("Check your DMs for a verification link!")
 
     async def handle_callback(self, request: web.Request) -> web.Response:
-        assert self.config is not None and self.session is not None
+        assert self.session is not None
 
         user_id = self._pop_state(request.query.get("state", ""))
         if user_id is None:
@@ -164,9 +139,9 @@ class Verification(commands.Cog):
             data={
                 "grant_type": "authorization_code",
                 "code": code,
-                "client_id": self.config.client_id,
-                "client_secret": self.config.client_secret,
-                "redirect_uri": self.config.redirect_uri,
+                "client_id": GOOGLE_CLIENT_ID,
+                "client_secret": GOOGLE_CLIENT_SECRET,
+                "redirect_uri": REDIRECT_URI,
             },
         ) as response:
             if not response.ok:
@@ -183,7 +158,7 @@ class Verification(commands.Cog):
                 google_id_token.verify_oauth2_token,
                 token_data.get("id_token", ""),
                 google_requests.Request(),
-                audience=self.config.client_id,
+                audience=GOOGLE_CLIENT_ID,
             )
         except (ValueError, GoogleAuthError):
             logger.exception("Received invalid id_token from Google")
@@ -194,20 +169,17 @@ class Verification(commands.Cog):
             )
 
         email = claims.get("email", "(unknown)")
-        if (
-            claims.get("hd") != self.config.hosted_domain
-            or claims.get("email_verified") is not True
-        ):
+        if claims.get("hd") != HOSTED_DOMAIN or claims.get("email_verified") is not True:
             return self._page(
                 "Wrong account",
-                f"{email} is not a @{self.config.hosted_domain} account. "
+                f"{email} is not a @{HOSTED_DOMAIN} account. "
                 f"Pick your Berkeley account instead, then run /verify again.",
                 403,
             )
 
-        guild = self.bot.get_guild(self.config.guild_id)
+        guild = self.bot.get_guild(GUILD_ID)
         member = guild and guild.get_member(user_id)
-        role = guild and guild.get_role(self.config.role_id)
+        role = guild and guild.get_role(ROLE_ID)
         if not member or not role:
             return self._page(
                 "Could not grant role",

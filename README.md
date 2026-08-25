@@ -16,7 +16,7 @@ Setup:
    with authorized redirect URI `$VERIFICATION_BASE_URL/callback`.
 2. Expose the bot's web server (default port 8080) at `VERIFICATION_BASE_URL`
    over HTTPS.
-3. Set the environment variables below. The cog is disabled if they're unset.
+3. Set the environment variables below (required, like `DB_URI`/`BOT_TOKEN`).
 
 | Variable | Description |
 | --- | --- |
