@@ -1,10 +1,8 @@
-import base64
-import hashlib
-import hmac
+import asyncio
 import html
-import json
 import logging
 import os
+import secrets
 import time
 from dataclasses import dataclass
 from urllib.parse import urlencode
@@ -13,6 +11,8 @@ import aiohttp
 import discord
 from aiohttp import web
 from discord.ext import commands
+from google.auth.transport import requests as google_requests
+from google.oauth2 import id_token as google_id_token
 
 logger = logging.getLogger(__name__)
 
@@ -21,20 +21,11 @@ GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 STATE_TTL = 600  # seconds
 
 
-def _b64encode(data: bytes) -> str:
-    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
-
-
-def _b64decode(data: str) -> bytes:
-    return base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))
-
-
 @dataclass(frozen=True)
 class Config:
     base_url: str
     client_id: str
     client_secret: str
-    state_secret: bytes
     guild_id: int
     role_id: int
     hosted_domain: str
@@ -47,7 +38,6 @@ class Config:
                 base_url=os.environ["VERIFICATION_BASE_URL"].rstrip("/"),
                 client_id=os.environ["VERIFICATION_GOOGLE_CLIENT_ID"],
                 client_secret=os.environ["VERIFICATION_GOOGLE_CLIENT_SECRET"],
-                state_secret=os.environ["VERIFICATION_STATE_SECRET"].encode(),
                 guild_id=int(os.environ["VERIFICATION_GUILD_ID"]),
                 role_id=int(os.environ["VERIFICATION_ROLE_ID"]),
                 hosted_domain=os.environ.get("VERIFICATION_HOSTED_DOMAIN", "berkeley.edu"),
@@ -67,6 +57,7 @@ class Verification(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.config = Config.from_environment()
+        self.pending: dict[str, tuple[int, float]] = {}  # state -> (user_id, expires_at)
         self.session: aiohttp.ClientSession | None = None
         self.runner: web.AppRunner | None = None
 
@@ -78,12 +69,7 @@ class Verification(commands.Cog):
         self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15))
 
         app = web.Application()
-        app.add_routes(
-            [
-                web.get("/verify", self.handle_verify),
-                web.get("/callback", self.handle_callback),
-            ]
-        )
+        app.add_routes([web.get("/callback", self.handle_callback)])
         self.runner = web.AppRunner(app, access_log=None)
         await self.runner.setup()
         site = web.TCPSite(self.runner, "0.0.0.0", self.config.port)
@@ -96,31 +82,16 @@ class Verification(commands.Cog):
         if self.session is not None:
             await self.session.close()
 
-    # State tokens: base64(json{uid, exp}) + "." + base64(hmac-sha256)
+    def _new_state(self, user_id: int) -> str:
+        now = time.time()
+        self.pending = {s: v for s, v in self.pending.items() if v[1] > now}
+        state = secrets.token_urlsafe(32)
+        self.pending[state] = (user_id, now + STATE_TTL)
+        return state
 
-    def _sign_state(self, user_id: int) -> str:
-        assert self.config is not None
-        payload = _b64encode(
-            json.dumps({"uid": user_id, "exp": int(time.time()) + STATE_TTL}).encode()
-        )
-        mac = hmac.new(self.config.state_secret, payload.encode(), hashlib.sha256).digest()
-        return f"{payload}.{_b64encode(mac)}"
-
-    def _check_state(self, state: str) -> int | None:
-        assert self.config is not None
-        if len(state) > 512:
-            return None
-        try:
-            payload, mac = state.split(".")
-            expected = hmac.new(self.config.state_secret, payload.encode(), hashlib.sha256)
-            if not hmac.compare_digest(expected.digest(), _b64decode(mac)):
-                return None
-            claims = json.loads(_b64decode(payload))
-            if not isinstance(claims["uid"], int) or claims["exp"] < time.time():
-                return None
-            return claims["uid"]
-        except (ValueError, KeyError, TypeError):
-            return None
+    def _pop_state(self, state: str) -> int | None:
+        user_id, expires_at = self.pending.pop(state, (None, 0.0))
+        return user_id if expires_at > time.time() else None
 
     @commands.hybrid_command()
     @commands.guild_only()
@@ -137,9 +108,23 @@ class Verification(commands.Cog):
             await ctx.send("You're already verified!", ephemeral=True)
             return
 
-        url = f"{self.config.base_url}/verify?state={self._sign_state(ctx.author.id)}"
+        query = urlencode(
+            {
+                "client_id": self.config.client_id,
+                "redirect_uri": self.config.redirect_uri,
+                "response_type": "code",
+                "scope": "openid email",
+                "hd": self.config.hosted_domain,
+                "prompt": "select_account",
+                "state": self._new_state(ctx.author.id),
+            }
+        )
         view = discord.ui.View()
-        view.add_item(discord.ui.Button(label="Sign in with Berkeley Google", url=url))
+        view.add_item(
+            discord.ui.Button(
+                label="Sign in with Berkeley Google", url=f"{GOOGLE_AUTH_URL}?{query}"
+            )
+        )
         message = (
             f"Sign in with your **@{self.config.hosted_domain}** Google account to get verified. "
             "This link is tied to your Discord account and expires in 10 minutes."
@@ -154,33 +139,10 @@ class Verification(commands.Cog):
                 return
             await ctx.send("Check your DMs for a verification link!")
 
-    async def handle_verify(self, request: web.Request) -> web.StreamResponse:
-        assert self.config is not None
-        state = request.query.get("state", "")
-        if self._check_state(state) is None:
-            return self._page(
-                "Link expired",
-                "This verification link is invalid or has expired. "
-                "Run /verify again in Discord to get a new one.",
-                400,
-            )
-        query = urlencode(
-            {
-                "client_id": self.config.client_id,
-                "redirect_uri": self.config.redirect_uri,
-                "response_type": "code",
-                "scope": "openid email",
-                "hd": self.config.hosted_domain,
-                "prompt": "select_account",
-                "state": state,
-            }
-        )
-        raise web.HTTPFound(f"{GOOGLE_AUTH_URL}?{query}", headers={"Cache-Control": "no-store"})
-
     async def handle_callback(self, request: web.Request) -> web.Response:
         assert self.config is not None and self.session is not None
 
-        user_id = self._check_state(request.query.get("state", ""))
+        user_id = self._pop_state(request.query.get("state", ""))
         if user_id is None:
             return self._page(
                 "Link expired",
@@ -189,15 +151,13 @@ class Verification(commands.Cog):
                 400,
             )
         code = request.query.get("code")
-        if not code or len(code) > 4096:
+        if not code:
             return self._page(
                 "Sign-in canceled",
                 "Google sign-in didn't complete. Run /verify again in Discord to retry.",
                 400,
             )
 
-        # The ID token comes straight from Google's token endpoint over TLS,
-        # so its claims are trusted without local signature verification.
         async with self.session.post(
             GOOGLE_TOKEN_URL,
             data={
@@ -217,9 +177,15 @@ class Verification(commands.Cog):
                 )
             token_data = await response.json()
 
-        claims = self._decode_id_token(token_data.get("id_token", ""))
-        if claims is None or claims.get("aud") != self.config.client_id:
-            logger.error("Received malformed or mismatched id_token from Google")
+        try:
+            claims = await asyncio.to_thread(
+                google_id_token.verify_oauth2_token,
+                token_data.get("id_token", ""),
+                google_requests.Request(),
+                audience=self.config.client_id,
+            )
+        except ValueError:
+            logger.exception("Received invalid id_token from Google")
             return self._page(
                 "Verification failed",
                 "Something went wrong during sign-in. Run /verify again in Discord to retry.",
@@ -266,15 +232,6 @@ class Verification(commands.Cog):
             "You can close this tab and head back to Discord.",
             200,
         )
-
-    @staticmethod
-    def _decode_id_token(id_token: str) -> dict | None:
-        try:
-            _, payload, _ = id_token.split(".")
-            claims = json.loads(_b64decode(payload))
-            return claims if isinstance(claims, dict) else None
-        except (ValueError, TypeError):
-            return None
 
     @staticmethod
     def _page(title: str, message: str, status: int) -> web.Response:

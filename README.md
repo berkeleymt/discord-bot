@@ -7,8 +7,8 @@ Discord bot for the Berkeley Math Tournament.
 The `verification` cog replaces the third-party EmailBot: members run `/verify`
 and sign in with their `@berkeley.edu` Google account to receive the Verified
 role. Google Workspace membership is checked via the `hd` claim on the ID
-token; no database state is used — the verification link carries an
-HMAC-signed token tied to the member's Discord ID (10 minute expiry).
+token (verified with google-auth); pending verifications are kept in an
+in-memory state map tied to the member's Discord ID (10 minute expiry).
 
 Setup:
 
@@ -23,7 +23,6 @@ Setup:
 | `VERIFICATION_BASE_URL` | Public HTTPS origin of the verification server, no trailing slash |
 | `VERIFICATION_GOOGLE_CLIENT_ID` | Google OAuth client ID |
 | `VERIFICATION_GOOGLE_CLIENT_SECRET` | Google OAuth client secret |
-| `VERIFICATION_STATE_SECRET` | Random secret for signing links (`openssl rand -hex 32`) |
 | `VERIFICATION_GUILD_ID` | Discord server ID |
 | `VERIFICATION_ROLE_ID` | Role to grant on success |
 | `VERIFICATION_HOSTED_DOMAIN` | Workspace domain to require (default `berkeley.edu`) |
