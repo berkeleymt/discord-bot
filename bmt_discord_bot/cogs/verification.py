@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
 
-import aiohttp
 import asyncpg
 import discord
 from aiohttp import web
@@ -18,14 +17,12 @@ from bmt_discord_bot.oidc import (
     GoogleIdentity,
     GoogleOidcClient,
     OidcError,
-    create_code_challenge,
 )
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_GUILD_ID = 786701065856221205
 DEFAULT_VERIFIED_ROLE_ID = 787468481431339049
-DEFAULT_OIDC_ISSUER = "https://accounts.google.com"
 DEFAULT_HOSTED_DOMAIN = "berkeley.edu"
 SESSION_TTL = timedelta(minutes=10)
 
@@ -37,7 +34,6 @@ class VerificationConfig:
     client_secret: str
     guild_id: int
     role_id: int
-    issuer: str
     hosted_domain: str
     port: int
 
@@ -70,7 +66,6 @@ class VerificationConfig:
             client_secret=client_secret,
             guild_id=int(os.environ.get("VERIFICATION_GUILD_ID", DEFAULT_GUILD_ID)),
             role_id=int(os.environ.get("VERIFICATION_ROLE_ID", DEFAULT_VERIFIED_ROLE_ID)),
-            issuer=os.environ.get("GOOGLE_OIDC_ISSUER", DEFAULT_OIDC_ISSUER),
             hosted_domain=os.environ.get("GOOGLE_HOSTED_DOMAIN", DEFAULT_HOSTED_DOMAIN).casefold(),
             port=int(os.environ.get("PORT", "8080")),
         )
@@ -86,7 +81,6 @@ class Verification(commands.Cog):
     def __init__(self, bot: Bot):
         self.bot = bot
         self.config = VerificationConfig.from_environment()
-        self.http_session: aiohttp.ClientSession | None = None
         self.runner: web.AppRunner | None = None
         self.oidc: GoogleOidcClient | None = None
 
@@ -98,11 +92,7 @@ class Verification(commands.Cog):
             )
             return
 
-        timeout = aiohttp.ClientTimeout(total=15)
-        self.http_session = aiohttp.ClientSession(timeout=timeout)
         self.oidc = GoogleOidcClient(
-            session=self.http_session,
-            issuer=self.config.issuer,
             client_id=self.config.client_id,
             client_secret=self.config.client_secret,
             redirect_uri=self.config.redirect_uri,
@@ -126,8 +116,6 @@ class Verification(commands.Cog):
     async def cog_unload(self):
         if self.runner is not None:
             await self.runner.cleanup()
-        if self.http_session is not None:
-            await self.http_session.close()
 
     @commands.hybrid_command()
     @commands.cooldown(2, 60, commands.BucketType.user)
@@ -245,16 +233,16 @@ class Verification(commands.Cog):
             return self._invalid_session_page()
 
         try:
-            authorization_url = await self.oidc.authorization_url(
+            authorization_url = self.oidc.authorization_url(
                 state=state,
                 nonce=nonce,
-                code_challenge=create_code_challenge(code_verifier),
+                code_verifier=code_verifier,
             )
-        except (aiohttp.ClientError, OidcError):
+        except OidcError:
             logger.exception("Failed to begin Google verification")
             return self._page(
                 "Verification unavailable",
-                "Google could not be reached. Please try again shortly.",
+                "Google sign-in could not be started. Please try again shortly.",
                 502,
             )
         redirect = web.HTTPFound(authorization_url)
@@ -298,8 +286,9 @@ class Verification(commands.Cog):
                 code=code,
                 code_verifier=session["code_verifier"],
                 nonce=session["nonce"],
+                state=state,
             )
-        except (aiohttp.ClientError, OidcError):
+        except OidcError:
             logger.exception("Google verification failed")
             return self._page(
                 "Verification failed",
@@ -373,7 +362,7 @@ class Verification(commands.Cog):
         except discord.NotFound as error:
             raise VerificationTargetUnavailable from error
 
-        subject_lock = f"verification-subject:{guild_id}:{identity.issuer}:{identity.subject}"
+        subject_lock = f"verification-subject:{guild_id}:{identity.subject}"
         user_lock = f"verification-user:{guild_id}:{discord_user_id}"
         async with self.bot.database.pool.acquire() as connection, connection.transaction():
             for lock_key in sorted((subject_lock, user_lock)):
@@ -386,15 +375,14 @@ class Verification(commands.Cog):
                 """
                     SELECT discord_user_id
                     FROM verified_identities
-                    WHERE issuer = $1 AND subject = $2 AND guild_id = $3
+                    WHERE subject = $1 AND guild_id = $2
                     """,
-                identity.issuer,
                 identity.subject,
                 guild_id,
             )
             user_identity = await connection.fetchrow(
                 """
-                    SELECT issuer, subject
+                    SELECT subject
                     FROM verified_identities
                     WHERE discord_user_id = $1 AND guild_id = $2
                     """,
@@ -402,11 +390,7 @@ class Verification(commands.Cog):
                 guild_id,
             )
             if subject_owner not in (None, discord_user_id) or (
-                user_identity is not None
-                and (
-                    user_identity["issuer"] != identity.issuer
-                    or user_identity["subject"] != identity.subject
-                )
+                user_identity is not None and user_identity["subject"] != identity.subject
             ):
                 raise IdentityAlreadyLinked
 
@@ -416,16 +400,14 @@ class Verification(commands.Cog):
             await connection.execute(
                 """
                     INSERT INTO verified_identities (
-                        issuer,
                         subject,
                         discord_user_id,
                         guild_id
                     )
-                    VALUES ($1, $2, $3, $4)
-                    ON CONFLICT (issuer, subject, guild_id)
+                    VALUES ($1, $2, $3)
+                    ON CONFLICT (subject, guild_id)
                     DO UPDATE SET verified_at = NOW()
                     """,
-                identity.issuer,
                 identity.subject,
                 discord_user_id,
                 guild_id,

@@ -11,13 +11,15 @@ dependencies = [
     "discord-ext-menus",
     "discord-ext-menus-views",
     "discord-py>=2.5.2",
+    "google-auth~=2.56.3",
+    "google-auth-oauthlib==1.4.0",
     "jishaku>=2.6.0",
     "parsedatetime>=2.6",
     "pillow>=11.2.1",
-    "pyjwt[crypto]~=2.13.0",
     "pylatex>=1.4.2",
     "pymupdf>=1.25.5",
     "python-dateutil>=2.9.0.post0",
+    "requests~=2.34.2",
     "typst>=0.13.2",
 ]
 
