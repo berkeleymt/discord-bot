@@ -16,6 +16,7 @@ class Bot(commands.Bot):
         "reminders",
         "viraj",
         "copycat",
+        "verification",
     ]
 
     def __init__(self, database: Database):
